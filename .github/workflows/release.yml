@@ -1,0 +1,116 @@
+name: Release APK
+
+# 打 tag（v1.4 / v1.5 …）即自动出正式签名 APK 并发布 GitHub Release。
+# 版本号从 tag 推导：versionName = tag 去掉前缀 v，versionCode = 提交数（单调递增）。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag（如 v1.4），必须已存在"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version from tag
+        id: ver
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) echo "::error::tag must start with 'v' (got: $TAG)"; exit 1 ;;
+          esac
+          VERSION="${TAG#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){1,3}$'; then
+            echo "::error::version part of tag must be numeric like 1.4 (got: $VERSION)"; exit 1
+          fi
+          CODE="$(git rev-list --count HEAD)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "resolved: $TAG -> versionName=$VERSION versionCode=$CODE"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # 正式签名：密钥不入库，从 Secrets 解码到临时文件。
+      # 发布流水线不接受 debug 回落——没有密钥就明确失败，避免发出不可覆盖安装的包。
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::KEYSTORE_B64 未配置：Release 流水线不回落 debug 签名。请在仓库 Secrets 里添加 KEYSTORE_B64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD。"
+            exit 1
+          fi
+          mkdir -p keystore
+          printf '%s' "$KEYSTORE_B64" | base64 -d > keystore/release.jks
+          echo "KEYSTORE_PATH=$PWD/keystore/release.jks" >> "$GITHUB_ENV"
+
+      - name: Assemble release
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew --no-daemon --stacktrace assembleRelease \
+            -PappVersionName="${{ steps.ver.outputs.name }}" \
+            -PappVersionCode="${{ steps.ver.outputs.code }}"
+
+      - name: Verify signature is not debug
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+          CERT="$(keytool -printcert -jarfile "$APK" | grep -m1 'SHA256:' || true)"
+          echo "cert: $CERT"
+          case "$CERT" in
+            *"CN=Android Debug"*|*"CN=AndroidDebug"*)
+              echo "::error::产物仍是 debug 签名，检查 Secrets 是否与 keystore 匹配"; exit 1 ;;
+          esac
+
+      - name: Rename APK with tag
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk \
+             "swipe-clean-${{ steps.ver.outputs.tag }}.apk"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: swipe-clean-${{ steps.ver.outputs.tag }}
+          path: swipe-clean-${{ steps.ver.outputs.tag }}.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "swipe-clean-$TAG.apk" --clobber
+          else
+            gh release create "$TAG" "swipe-clean-$TAG.apk" \
+              --title "$TAG" \
+              --generate-notes \
+              --verify-tag
+          fi

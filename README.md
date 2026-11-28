@@ -99,8 +99,36 @@ APK 产物：`app/build/outputs/apk/release/app-release.apk`。
 克隆仓库自行构建时没有密钥，会自动退回 debug 签名，产出的 APK 同样可安装，
 但无法覆盖由官方 Release 安装的版本。
 
-CI：推送到 `main` 后由 GitHub Actions 编译，产物在 Actions 的 Artifacts（`swipe-clean-release`）中下载。
-纯文档改动（`**.md` / `docs/**`）不触发编译。
+本地构建指定版本号（不指定则用 `app/build.gradle.kts` 里的默认值）：
+
+```bash
+./gradlew assembleRelease -PappVersionName=1.5 -PappVersionCode=6
+```
+
+### CI
+
+| 触发 | 工作流 | 产出 |
+| --- | --- | --- |
+| push 到 `main`（改动非 `**.md` / `docs/**`） | `Build APK`（`.github/workflows/build.yml`） | Actions 的 Artifacts 里 `swipe-clean-release.zip`；没配密钥时回落 debug 签名 |
+| 推 `v*` tag（如 `v1.5`） | `Release APK`（`.github/workflows/release.yml`） | 正式签名 APK + 自动创建的 GitHub Release（资产 `swipe-clean-v1.5.apk`） |
+
+`Release APK` 的行为：
+
+- **版本号从 tag 推导**：`versionName` = tag 去掉 `v`（`v1.5` → `1.5`），
+  `versionCode` = 仓库提交数（单调递增，不必手工维护）。
+- **不回落 debug 签名**：`KEYSTORE_B64` 缺失会直接失败并提示配置 Secrets，
+  避免发布出无法覆盖安装的包；构建后还会用 `keytool -printcert` 校验证书不是 `CN=Android Debug`。
+- 已存在同名 Release 时只覆盖上传 APK，不重建 Release 条目。
+- 也可在 Actions 页手动 `Run workflow` 并填一个已存在的 tag。
+
+发布新版本只需三步：
+
+```bash
+git tag v1.5
+git push origin v1.5
+```
+
+（需要仓库有写权限；`GITHUB_TOKEN` 由 workflow 自带的 `permissions: contents: write` 提供。）
 
 ## 兼容性
 

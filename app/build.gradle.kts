@@ -12,8 +12,10 @@ android {
         applicationId = "io.github.lmq00.swipeclean"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.4"
+        // 版本号可被 -PappVersionName / -PappVersionCode 覆盖（Release 流水线按 tag 推导），
+        // 本地构建不带参数时用下面的默认值。
+        versionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 5
+        versionName = (findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.4"
     }
 
     signingConfigs {

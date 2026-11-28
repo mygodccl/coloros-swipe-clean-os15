@@ -1,6 +1,7 @@
 # 划卡控制（ColorOS Swipe Clean）
 
 ColorOS / realme UI 上自由控制「最近任务划卡能否杀死 App」的 LSPosed 模块。
+适配 **ColorOS 15 / 16**，已在 **realme UI 6.0（realme GT7 Pro）** 实机验证。
 
 系统内置了一套白名单（`remove_task_filter_pkg` / `remove_task_filter_proc` 等）决定划掉卡片后
 进程是否被杀，普通用户无法修改。本模块在判定点上做运行时 Hook，提供 UI 让用户按 App 选择行为。
@@ -63,6 +64,9 @@ force-stop（`utils.p.b`），与系统清理走同一条路。
 `G0` 的闸门（通话中 `Z0`、同包多任务 `J0`）都同时比较 `pkgName` 与 `userId`，
 因此本体与各分身互不影响。
 
+CO15（Athena 5.3.0）把这些类全量混淆了（判定 `i1.k0`、动作 `c2.u0`、force-stop `q2.p`），
+模块不认类名、只按形状与描述符挂载，对照表见 [`docs/references.md`](docs/references.md) §11。
+
 模块另有一处与杀不杀无关的 Hook：放行**本模块自己**的 provider 冷启动
 （`OplusAppStartupManager#shouldPreventStartProvider`），否则 ColorOS 会拦掉配置拉取。
 只对本模块包名生效，不改变其它应用的启动策略。
@@ -100,15 +104,26 @@ CI：推送到 `main` 后由 GitHub Actions 编译，产物在 Actions 的 Artif
 
 ## 兼容性
 
-- 目标：ColorOS 16（Android 16）/ Athena 6.0.1（`versionCode 601`，构建提交 `62c260e`）。
-  已在 realme UI 实机验证。
-- 其它 ColorOS 版本可能因框架类名或返回值语义变化而失效；失效时模块只记录日志，不改变系统行为。
+| ROM | 底座 / 版本 | 状态 |
+| --- | --- | --- |
+| **realme UI 6.0**（realme GT7 Pro，`RMX5010` / `V15.0.0`） | ColorOS 15 / Android 15 / Athena 5.3.0 | ✅ **已实机验证**（锁定、必杀、分身列表均实测通过） |
+| **ColorOS 15** | Android 15 / Athena 5.3.0（`versionCode 530`） | ✅ 已支持（与 GT7 Pro 同一套锚点，靠描述符探测命中） |
+| ColorOS 16 | Android 16 / Athena 6.0.1（`versionCode 601`，构建提交 `62c260e`） | ✅ 上游已支持并实机验证 |
+
+- athena 侧两套类名（CO16 未混淆 / CO15 全量混淆）由 `hook/RomProfile.kt` 的描述符描述，
+  运行时按「判定类能否 `Class.forName`」选第一套命中的；装载日志里的
+  `athena profile: coloros15/athena5` 就是走了 CO15 那套（取证与对照表见 docs/references.md §11）。
+- 其它 ColorOS / realme UI 版本可能因框架类名或 athena 混淆映射变化而失效；失效时模块只记录日志
+  （`athena profile not matched` / `athena swipe hook missing`），不改变系统行为。
 
 ## 已知限制
 
 - **系统应用不受名单控制**：`G0()` 把 `procDetailInfo.system == true` 的应用交给另一分支 `I0()`，
   该分支不经过 `getStopType`。UI 默认不显示系统应用，与此一致。
-- **最近任务里手动锁定过的卡片**由 `isRecentLockTask` 保护，本模块不覆盖。
+- **最近任务里锁定过的卡片**：锁定即不被清理，卡片照常消失——这与系统语义一致，本模块跟随。
+  注意必杀是「跳过 athena 决策方法直接 force-stop」，会绕过系统自带的锁定闸门，
+  因此模块自己补了锁定判断（读 `OplusCommonConfig` 的 `recent_lock_list`，见 docs/decisions.md §10）；
+  自检方法是看 logcat 里的 `recent lock list(u0)=[…]` 是否含该应用（为空则锁定保护不生效）。
 - **同一 userId 下同包多任务**：某应用在**同一个 user** 里有多张卡片时，划掉其中一张不会杀进程——
   athena 的 `J0()` 检测到该包还有其它任务会跳过整段处理。本体与分身是不同 user，
   **不受此限制影响**。属系统既有行为，模块不介入。
@@ -122,9 +137,11 @@ CI：推送到 `main` 后由 GitHub Actions 编译，产物在 Actions 的 Artif
 
 1. LSPosed 里模块是否启用、作用域里 **系统框架** 是否勾选（必须是进程名 `system`）。
 2. 日志：`/data/adb/lspd/log/modules_*.log` 里搜 `SwipeClean`，正常应有
-   `swipe hooks installed: 2` / `app startup hooks installed: 1` / `athena hooks installed: 1` /
+   `swipe hooks installed: 2` / `app startup hooks installed: 1` / `athena hooks installed: 3` /
    `athena swipe hooks installed: 1`，随后是 `config restored from cache: …`、
    `config bridge ready (attempt=N)` 与 `config loaded: …`。
+   划卡时的判定日志形如 `athena swipe force kill: <pkg>#<userId> locked=false`、
+   `athena swipe locked keep: <pkg>#<userId>`、`swipe-up force kill: …`。
 3. 若出现 `swipe-up keep:` / `athena swipe keep:` 但进程仍死，属未覆盖的路径，请附日志反馈。
 4. **改了配置但不生效**：先看模块日志里有没有 `config loaded: keep=[…] kill=[…]`。
    - **有且内容正确** → 配置已到 Hook 侧，问题在判定链（看下一条）。

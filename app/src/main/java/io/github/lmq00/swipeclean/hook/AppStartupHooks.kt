@@ -50,6 +50,9 @@ internal object AppStartupHooks {
 
     private const val METHOD_NAME = "shouldPreventStartProvider"
 
+    /** provider 记录的类型名：CO15/CO16 都是 `com.android.server.am.ContentProviderRecord`。 */
+    private const val CONTENT_PROVIDER_RECORD = "com.android.server.am.ContentProviderRecord"
+
     /** 前若干次「改写拦截」打日志，避免刷屏。 */
     private const val LOG_LIMIT = 10
 
@@ -65,33 +68,43 @@ internal object AppStartupHooks {
         }
         var hooked = 0
         for (method in clazz.declaredMethods) {
-            if (method.name == METHOD_NAME && method.parameterCount == 5) {
-                module.hook(method).intercept { chain ->
-                    // 参数顺序：0=ProcessRecord, 1=ContentProviderRecord, 2=ApplicationInfo,
-                    // 3=callingPackage, 4=callingUid
-                    val target = targetPackage(chain.getArg(1), chain.getArg(2))
-                    if (target != Config.MODULE_PACKAGE) {
-                        chain.proceed()
+            if (method.name != METHOD_NAME) continue
+            // 参数位置按类型找，不写死 5 个参数：CO16 实测是
+            // (ProcessRecord, ContentProviderRecord, ApplicationInfo, String, int)，
+            // 其它版本若增减参数（例如多一个 scenePriority），这里仍能取到目标对象。
+            val providerIndex = method.parameterTypes.indexOfFirst {
+                it.name == CONTENT_PROVIDER_RECORD || it.simpleName == "ContentProviderRecord"
+            }
+            val appInfoIndex = method.parameterTypes.indexOfFirst {
+                it.name == "android.content.pm.ApplicationInfo"
+            }
+            if (providerIndex < 0 && appInfoIndex < 0) continue
+            module.hook(method).intercept { chain ->
+                val target = targetPackage(
+                    if (providerIndex >= 0) chain.getArg(providerIndex) else null,
+                    if (appInfoIndex >= 0) chain.getArg(appInfoIndex) else null,
+                )
+                if (target != Config.MODULE_PACKAGE) {
+                    chain.proceed()
+                } else {
+                    val prevented = chain.proceed() as? Boolean ?: false
+                    if (!prevented) {
+                        false
                     } else {
-                        val prevented = chain.proceed() as? Boolean ?: false
-                        if (!prevented) {
-                            false
-                        } else {
-                            if (overridden < LOG_LIMIT) {
-                                overridden++
-                                module.log(
-                                    Log.INFO,
-                                    TAG,
-                                    "allowed provider start for ${Config.MODULE_PACKAGE}" +
-                                        " (vendor block overridden)",
-                                )
-                            }
-                            false
+                        if (overridden < LOG_LIMIT) {
+                            overridden++
+                            module.log(
+                                Log.INFO,
+                                TAG,
+                                "allowed provider start for ${Config.MODULE_PACKAGE}" +
+                                    " (vendor block overridden)",
+                            )
                         }
+                        false
                     }
                 }
-                hooked++
             }
+            hooked++
         }
         module.log(Log.INFO, TAG, "app startup hooks installed: $hooked")
     }

@@ -90,8 +90,13 @@ internal object SwipeKillHooks {
                         FILTER_SKIP
                     }
                     Config.MODE_KILL -> {
-                        module.log(Log.INFO, TAG, "swipe-up force kill: $key")
-                        FILTER_FORCE_KILL
+                        if (RecentLock.isLocked(pkg, userId)) {
+                            module.log(Log.INFO, TAG, "swipe-up locked keep: $key")
+                            FILTER_SKIP
+                        } else {
+                            module.log(Log.INFO, TAG, "swipe-up force kill: $key")
+                            FILTER_FORCE_KILL
+                        }
                     }
                     else -> chain.proceed()
                 }

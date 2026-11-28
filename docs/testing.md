@@ -24,7 +24,7 @@
 | 配置通道 + 开机缓存 | `su -c 'dumpsys activity providers' \| grep -a -A3 'io.github.lmq00.swipeclean/.ConfigProvider'`；`su -c 'dumpsys activity broadcasts' \| grep -a 'io.github.lmq00.swipeclean.CONFIG_CHANGED'`；`su -c 'cat /data/system/swipeclean_config.json'` | `ContentProviderRecord{… io.github.lmq00.swipeclean/.ConfigProvider}`、`proc=ProcessRecord{… 8735:io.github.lmq00.swipeclean/u0a465}`、`Action: "io.github.lmq00.swipeclean.CONFIG_CHANGED"`；完整重启后 **1 秒**（`12:28:02.754`）出现 `config restored from cache: keep=[…] kill=[…]`，早于任何拉取 |
 | 模块自身恒不杀 | 在最近任务里划本模块卡片（两次） | `swipe-up keep: io.github.lmq00.swipeclean#0`，进程 pid 不变（实测 pid 8735 存活、未重启） |
 | 分身独立设置 | 本体与两个分身同时有任务，只划其中一张；`su -c 'logcat -b events -d' \| grep -a -E "am_kill\|am_proc_start" \| grep -a <pkg>` | 划本体卡 → `am_kill [0,…]` ×3（`com.xunmeng.pinduoduo` / `:titan` / `:sandboxed_process0`）；划分身卡 → `athena swipe keep: com.xunmeng.pinduoduo#998`（或 `#999`），`u998_a367`（或 `u999_a367`）三进程存活，另一 user 不受影响 |
-| 5 个 Hook 命中 | `su -c "grep -a SwipeClean '$LOG' \| grep -aE 'loaded:\|hooks installed'"` | `loaded: process=system, systemServer=true, api=102`、`swipe hooks installed: 2`、`app startup hooks installed: 1`、`athena hooks installed: 1`、`athena swipe hooks installed: 1` |
+| 5 个 Hook 命中 | `su -c "grep -a SwipeClean '$LOG' \| grep -aE 'loaded:\|profile:\|hooks installed'"` | `loaded: process=system, systemServer=true, api=102`、`athena profile: coloros16/athena6`（CO15 上是 `coloros15/athena5`）、`swipe hooks installed: 2`、`app startup hooks installed: 1`、`athena hooks installed: 3`、`athena swipe hooks installed: 1` |
 
 补充判据：
 
@@ -86,10 +86,11 @@ su -c 'dumpsys activity broadcasts' | grep -a 'io.github.lmq00.swipeclean.CONFIG
 
 ```
 loaded: process=system, systemServer=true, api=102
+athena profile: coloros16/athena6
 swipe hooks installed: 2
 app startup hooks installed: 1
 config restored from cache: keep=[com.omarea.vtools#0, github.tornaco.android.thanos.pro#0, com.termux#0] kill=[com.xunmeng.pinduoduo#999, com.xunmeng.pinduoduo#0, com.xunmeng.pinduoduo#998]
-athena hooks installed: 1
+athena hooks installed: 3
 athena swipe hooks installed: 1
 ```
 
@@ -112,11 +113,12 @@ athena swipe hooks installed: 1
 loaded: process=system, systemServer=true, api=102
 swipe hooks installed: 2
 app startup hooks installed: 1
-athena class not found: com.oplus.athena.common.parser.athena.FilterHelper   ← athena 尚未加载，预期
+athena profile not matched: com.oplus.athena.common.parser.athena.FilterHelper, i1.k0   ← athena 尚未加载，预期
 config restored from cache: keep=[…] kill=[…]                                ← 开机即用上次名单（不依赖 App）
 config receiver register failed (retry pending)                              ← 首次尝试，AMS 未就绪，预期
 config pull failed: NullPointerException: …                                  ← 同上
-athena hooks installed: 1
+athena profile: coloros16/athena6                                            ← athena 加载后补挂，选中的描述符
+athena hooks installed: 3
 athena swipe hooks installed: 1
 allowed provider start for io.github.lmq00.swipeclean (vendor block overridden)
 config bridge ready (attempt=13)
@@ -217,3 +219,27 @@ dual users=[998, 999] ordinals={999=1, 998=2} packages={998=…, 999=…}
 
 **测试样本**：拼多多 `com.xunmeng.pinduoduo`，user 998 / 999 各一个分身
 （uid `99810367` / `99910367`），本体 uid `10367`。
+
+## 5. 锁定卡片（必杀名单 + 最近任务锁定）
+
+锁定语义要在**必杀名单里的应用**上验证，否则测到的是厂商自己「白名单不杀」的行为。
+
+```bash
+# 1. 打开应用 → 最近任务里长按卡片锁定 → 划掉卡片
+su -c "grep -a SwipeClean '$LOG' | grep -a -E 'locked|kill' | tail -5"
+su -c 'logcat -d -s SwipeClean:I' | grep -a 'recent lock list'
+
+# 2. 解锁后再划一次
+su -c 'logcat -b events -d' | grep -a am_kill | grep -a <pkg>
+```
+
+判据：
+
+- 锁定：`athena swipe locked keep: com.xunmeng.pinduoduo#0`（athena 侧）+
+  `swipe-up locked keep: com.xunmeng.pinduoduo#0`（框架侧）；卡片消失、`am_kill` **无记录**、进程仍在
+- 解锁：`athena swipe force kill: com.xunmeng.pinduoduo#0 locked=false`；`am_kill ... due to o-stop(0)` 三行起
+- 数据源自检：`logcat -d -s SwipeClean:I` 里的 `recent lock list(u0)=[pkg#userId, …]`
+  必须能看到被锁定的条目；若为空表，说明该 ROM 没有把锁定状态发布到 `recent_lock_list`，
+  锁定保护失效（原因与替代数据源见 docs/decisions.md §10）
+- 每个 user 的锁定互相独立：列表里可同时出现 `com.tencent.mm#0` 与 `com.tencent.mm#999`，
+  判定必须按 `pkg#userId` 精确比对，不能只比包名

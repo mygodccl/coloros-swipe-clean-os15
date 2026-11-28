@@ -11,9 +11,9 @@
 三条判据（全部可观察，缺一不可）：
 
 1. LSPosed 里模块**已启用**，且作用域勾选的是**进程名 `system`**（界面显示「Android 系统」）。
-2. 模块日志里有 4 条安装行：`swipe hooks installed: 2`、`app startup hooks installed: 1`、
-   `athena hooks installed: 1`、`athena swipe hooks installed: 1`，以及
-   `loaded: process=system, systemServer=true, api=102`。
+2. 模块日志里有 5 条安装行：`athena profile: <描述符>`、`swipe hooks installed: 2`、
+   `app startup hooks installed: 1`、`athena hooks installed: 3`、
+   `athena swipe hooks installed: 1`，以及 `loaded: process=system, systemServer=true, api=102`。
 3. 配置侧：`config restored from cache:` / `config bridge ready (attempt=N)` / `config loaded:`。
 
 挂点位置与数量见 docs/architecture.md §判定链与 Hook 点。
@@ -53,8 +53,19 @@ su -c 'ls -l /data/system/swipeclean_config.json'
   —— `onSystemServerStarting` 早于 AMS 初始化，此时注册接收器与拉取 provider 都会 NPE，
   `ConfigBridge` 带重试（1s × 30 + 5s × 60）。实测本回调 22:51:03.958 失败，AMS 就绪约 22:51:04.3。
 - `config pull failed: <异常>` 只在**失败原因变化**时打一条，不刷屏。
-- `athena class not found: com.oplus.athena.common.parser.athena.FilterHelper`
-  —— athena 尚未加载，预期；之后由 `onPackageLoaded` 补挂。
+- `athena profile not matched: com.oplus.athena.common.parser.athena.FilterHelper, i1.k0`
+  —— 两套描述符的判定类都加载不到：要么 athena 还没起来（`installWhenReady` 每 2 秒重试，
+  共 30 次），要么这台机器是第三套映射（按 docs/references.md §11.1 取证后加一条 `AthenaProfile`）。
+
+### 3.1 `athena swipe hook missing` / `athena swipe hooks installed: 0`
+
+- **现象**：`athena profile: coloros15/athena5` 之后跟着 `athena swipe hook missing: c2.u0#x0`，
+  或 `athena swipe hooks installed: 0`。
+- **判据**：描述符选对了但动作类/方法名对不上——同一 ROM 的小版本更新可能重排混淆映射。
+  后果是「不杀」仍然生效（Hook 3 返回 `0`），但「必杀」会退化为只靠 Hook 3 返回 `2`，
+  带常驻服务的应用（微信、支付宝等）可能被决策方法里的闸门拦下。
+- **处置**：按 docs/references.md §11.1 重新反编译本机 `Athena.apk`，找到
+  `SwipeUpClearAction` 对应的类与「末位 `ProcDetailInfo` 的 5 参方法」，更新 `RomProfiles`。
 
 ## 4. 开机窗口内拉取全失败
 

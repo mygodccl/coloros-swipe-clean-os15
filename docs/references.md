@@ -460,3 +460,86 @@ pm list packages -U --user 999  → package:com.xunmeng.pinduoduo uid:99910367
 
 未覆盖（见 §9）：系统应用分支 `I0()`、最近任务锁定的卡片、
 **同一 userId 下**同包多任务（`J0` 跳过）。
+
+## 11. ColorOS 15（Athena 5.3.0）的挂点差异
+
+**本节回答**：同一条划卡链路在 ColorOS 15 上对应哪些类；与 §4/§5 相比哪些名字变了。
+素材来自实机逆向（RMX5010 / `V15.0.0` / Android 15 / SDK 35 / KernelSU / LSPosed 2.2.1）。
+
+### 11.1 素材
+
+| 项 | 值 |
+|---|---|
+| Athena | `5.3.0`，versionCode `530`，minSdk 34 / targetSdk 35，`/system_ext/app/Athena/Athena.apk` |
+| Athena md5 | `A2CC957D08EA7FB835A5BC23C48393EA`（3,753,385 B） |
+| `services.jar` | md5 `AC1CD6B0EA04F8D375174FDD064BC27F`（36,855,401 B） |
+| `oplus-services.jar` | md5 `380821073C8D3FDA3E56F815707FB74F`（20,531,663 B），路径 `/system/framework/oplus-services.jar` |
+
+Athena 5.3.0 **是全量混淆的**：大量顶层单字母包（`a0`..`z3`、`c2`、`i1`、`q2`），
+`com.oplus.athena.*` 只保留了少数子包（如 `...prockill.clear.externalclear`）。
+§3/§4 里"athena 包名未混淆"的结论只对 6.x 成立，因此两版不能共用类名。
+
+复现：
+
+```bash
+adb pull /system_ext/app/Athena/Athena.apk
+adb pull /system/framework/services.jar
+adb pull /system/framework/oplus-services.jar
+jadx -d out Athena.apk
+jadx --single-class com.android.server.wm.OplusAthenaManager oplus-services.jar
+jadx --single-class com.android.server.wm.ActivityTaskSupervisorExtImpl oplus-services.jar
+jadx --single-class com.android.server.am.OplusAppStartupManager oplus-services.jar
+jadx --single-class com.android.server.wm.ActivityTaskSupervisor services.jar
+```
+
+**进程归属**：`AndroidManifest.xml` 里 systemservice 仍是 `android:process="system"`；
+system_server 的 `/proc/<pid>/map_files` 能看到 `Athena.apk` / `Athena.vdex` 已映射。
+因此 `scope.list = system` 的注入方式不变。
+
+### 11.2 路径 A 不变
+
+`oplus-services.jar` → `com/android/server/wm/OplusAthenaManager.java:109-158`：
+`stageProtectList` / `remove_task_filter_pkg` → `1`，`remove_task_filter_proc` → `2`，
+默认 `0`，有前台服务且在 `NOT_SKIP` 名单 → `3`。语义与 §5.1 一致。
+
+调用点 `ActivityTaskSupervisorExtImpl.java:176-177`，仍是唯一调用点，经
+`OplusFeatureCache.get(IOplusAthenaManager.DEFAULT)` 转发。
+
+`services.jar` → `ActivityTaskSupervisor.java:1871-1909` 的 `killTaskProcessesIfPossible(Task)`
+分支同 §5.2（`task.getBasePackageName()` 可用作兜底锚点）。
+
+### 11.3 路径 B：类名对照
+
+| 环节 | CO16 / Athena 6.0.1（§4） | CO15 / Athena 5.3.0 |
+|---|---|---|
+| 清理动作入口 | `...prockill.clear.d#G0(Bundle)` | 同名包 `...clear.d`（未混淆，`G0` 一致） |
+| 划卡动作类 | `...prockill.clear.v`（`SwipeUpClearAction`） | `c2.u0`（`extends c2.d`，TAG 仍是 `SwipeUpClearAction`） |
+| 决策方法 | `v#D0(t, h, r0.a, ClearRecord, ProcDetailInfo)` | `u0#x0(t, h, b1.a, ClearRecord, ProcDetailInfo)`，`u0.java:384-399` |
+| 系统应用分支 | `v#I0(...)` | `u0#B0(...)`，`u0.java:67-112` |
+| 判定类 | `FilterHelper`（`getStopTypeInner`） | `i1.k0`；`B0()` 单例（`k0.java:212`） |
+| 判定入口 | `getStopType(p, a)` / `(p, a, list)` | `U0(p, a)`（`k0.java:1066`）、`V0(p, a, list)`（`k0.java:1110`） |
+| 判定实现 | `getStopTypeInner` | `W0(p, a)`（`k0.java:1136`）：`persist → 1`，其余按名单给 `0/1` |
+| force-stop 封装 | `utils.p#b(Context, String, int, int, int, String, String)` | `q2.p#b`，同签名（`q2/p.java:86`） |
+| force-stop 落点 | `j1.h.g(...)` | `x1.c.i(pkg, userId, 13, type + 2000, "o-stop(...)")`（`q2/p.java:111`） |
+| 模型 | `com.oplus.app.athena.ProcDetailInfo` | 同名：`pkgName`(:31)、`userId`(:40)、`system`(:37)、`taskId`(:38) 全 public |
+
+`i1.k0#B0().U1()`（`k0.java:1070-1098`）推送的 key 含 `remove_task_filter_pkg` /
+`remove_task_filter_proc`，确认 `i1.k0` 就是 6.x 的 `FilterHelper`。
+
+**「不杀」在 CO15 必须返回 `0`**：`x0` 只对 `0` 完全跳过，`1` 会继续进入杀子进程分支
+（`u0.java:384-399`）。厂商自己的 `persist → 1` 语义不能直接复用。
+
+### 11.4 配置通道不变
+
+`OplusAppStartupManager.java:2163`：
+`shouldPreventStartProvider(ProcessRecord, ContentProviderRecord, ApplicationInfo, String, int)`
+5 参签名与 §8.2 一致，闸门链（`validStartupWithRestrict` → `handleStartProvider` →
+`!isAllowStartFromProvider`）仍在。
+
+### 11.5 结论
+
+- 框架侧（Hook 1/2）**零改动**。
+- athena 侧（Hook 3/4/force-stop）只需换锚点，已收进 `hook/RomProfile.kt` 的 `AthenaProfile`。
+- 判定方法按形状挂（`int` + 首参 `ProcDetailInfo` + 2~3 参），两版共用一条规则，
+  不必逐个记 `getStopTypeInner` / `U0` / `V0` / `W0`。
+- 单字母名同一 APK 内稳定、跨 ROM 必变 → 新 ROM 只加一条描述符，不改 Hook 逻辑。

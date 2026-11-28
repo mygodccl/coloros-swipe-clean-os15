@@ -120,3 +120,49 @@
 - **被否决**：在 Termux 里装 SDK 自建——不可行（无 `aapt2`），且会与 CI 产物不一致。
 - **证据来源**：`.github/workflows/build.yml`；CI run `35820482374`（HEAD `5562ef9`）`conclusion=success`。
   构建与发版步骤见 `见 docs/development.md §构建`、`见 docs/development.md §发布 Release`；验证步骤见 `见 docs/testing.md §3 六步可复现验证`。
+
+## 9. athena 侧用「ROM 描述符 + 形状探测」，而不是写死两套类名
+
+- **决策**：athena 侧不再把 `clear.v` / `utils.p` / `getStopTypeInner` 写进 Hook 逻辑，
+  而是由 `hook/RomProfile.kt` 的 `AthenaProfile` 描述一套锚点（判定类、划卡动作类#方法、
+  force-stop 类#方法），运行时按「判定类能否 `Class.forName`」选第一套命中的；
+  判定方法不认名字，只认形状——「返回 `int`、首参 `ProcDetailInfo`、2~3 个参数」。
+- **理由**：CO15（Athena 5.3.0）是**全量混淆**的：判定类是 `i1.k0`、动作类是 `c2.u0`、
+  决策方法叫 `x0`、force-stop 在 `q2.p`，与 CO16 的 `FilterHelper` / `clear.v` / `D0` / `utils.p`
+  无一相同（对照表见 `见 docs/references.md §11.3`）。这些单字母名同一 APK 内稳定，
+  但跨 ROM 版本必变；把名字写死在 Hook 代码里，每加一个 ROM 就要改一处判断逻辑。
+  形状匹配则两版共用一条规则（CO16 的 `getStopTypeInner`、CO15 的 `U0`/`W0` 都会被命中）。
+- **被否决**：
+  - **按 `Build.VERSION.RELEASE` / Athena versionCode 分支**：版本号只能近似 ROM，
+    同一大版本内小版本也可能换映射；而且判不出「用户换了第三方 Athena」这种情形。
+    改为探测类是否存在，命中即用，命中不了就明确报 `athena profile not matched`。
+  - **只保留框架侧 Hook（不带 athena）**：框架侧返回值 `3` 之后仍会被决策方法里的闸门与
+    `killProcessesForRemovedTask` 的 `setWaitingToKill` 拦下（§1 已否决）。
+  - **兜底 Hook `ActivityTaskSupervisor#killTaskProcessesIfPossible`**：CO15/16 都存在这个锚点，
+    但它在 `removeTask` 流程内、同步执行，直接 force-stop 有重入风险；且拿不到 athena 的保护名单、
+    最近任务锁判断，会误杀用户在 athena 里保护的应用。仅在 athena 侧完全找不到时作为 Plan B 记录，本轮不实现。
+- **证据来源**：`hook/RomProfile.kt`、`hook/AthenaHooks.kt`；
+  两版素材的 md5、行号与对照表见 `见 docs/references.md §11`。
+
+## 10. 「锁定卡片」优先于必杀名单
+
+- **决策**：判定必杀之前先查「最近任务锁定」；命中锁定则按保留处理——athena 判定方法返回 `0`、
+  划卡动作不调 force-stop、框架侧返回 `1`。锁定只对必杀名单生效，未锁定的应用行为不变。
+- **理由**：本模块的必杀是**跳过 athena 的划卡决策方法、直接调它的 force-stop**（见 §1），
+  因此也跳过了决策方法里的锁定闸门 `F0()`（CO15 `c2.u0#x0`，`u0.java:387`：
+  `iU0 == 2 && ... && (aVar.d(pkg) || !F0(proc))`）。厂商语义是「锁定即不清理，卡片仍会被移除」，
+  这个语义只能由模块自己补回来，否则锁定卡片会被照杀。
+- **数据源**：`OplusCommonConfig#getConfigInfoAsUser("recent_lock_list", 1, userId)`，
+  取 `Bundle.getStringArrayList("recent_lock_list")`，元素形如 `pkg#userId`——
+  与 athena 自己 `i1.k0#M0(userId)`（即 `F0()` 的数据源）读的是同一条公共配置。
+  列表按 user 独立（实测同包里可见 `#0` 与 `#999` 并存），因此必须按 `pkg#userId` 精确比对。
+- **被否决**：
+  - **`OplusListManagerImpl#getRecentLockListWithUserIdAsUser()`**（v1.3 曾用过）：
+    `getInstance()` 在单例尚未初始化时会**新建一个空实例**，读到的永远是空表；
+    真机表现就是「锁定卡片照样被杀」（日志里只有 `athena swipe force kill`，没有 `locked keep`）。
+  - **不判断锁定、让用户自己把应用从必杀名单里去掉**：等于把厂商已有的锁定语义废掉，
+    而且用户在最近任务里锁定卡片时不会预期它仍被杀。
+- **证据来源**：`hook/RecentLock.kt`；真机日志 `athena swipe locked keep: com.xunmeng.pinduoduo#0`（锁定）
+  与 `athena swipe force kill: com.xunmeng.pinduoduo#0 locked=false`（解锁后），
+  `recent lock list(u0)=[com.xunmeng.pinduoduo#0, com.tencent.mm#999, …]`；
+  验证步骤见 `见 docs/testing.md §5`。

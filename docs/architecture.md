@@ -22,6 +22,8 @@ app/src/main/java/io/github/lmq00/swipeclean/
     ├── ConfigBridge.kt    Hook 侧配置读取与缓存
     ├── SwipeKillHooks.kt  框架侧 Hook（路径 A）
     ├── AthenaHooks.kt     athena 侧 Hook（路径 B）
+    ├── RomProfile.kt      athena 锚点描述符（CO16 / CO15 两套，运行时探测选第一套命中的）
+    ├── RecentLock.kt      最近任务锁定判定（读 OplusCommonConfig 的 recent_lock_list）
     └── AppStartupHooks.kt 放行本模块自身 provider 冷启动（配置通道的前提）
 ```
 
@@ -58,19 +60,31 @@ app/src/main/java/io/github/lmq00/swipeclean/
 | --- | --- | --- | --- | --- | --- |
 | 1 | 框架侧判定实现 | `com.android.server.wm.OplusAthenaManager#getRemoveTaskFilterType(WindowProcessController)` | 真正的判定实现，覆盖直接调用者 | 返回 `1`（不杀）/ `3`（强杀） | `swipe-up keep: com.omarea.vtools#0`、`swipe-up force kill: com.xunmeng.pinduoduo#0` |
 | 2 | 框架侧唯一调用点 | `com.android.server.wm.ActivityTaskSupervisorExtImpl#getRemoveTaskFilterType(WindowProcessController)` | 唯一调用点，保证拦到 | 同上 | 同上（两处共用 `swipe hooks installed: 2` 与 `filter query: <pkg>#<userId>`） |
-| 3 | athena 保留判定 | `com.oplus.athena.common.parser.athena.FilterHelper#getStopTypeInner(ProcDetailInfo, r0.a)` | 覆盖内存清理、深度清理等其它调用方 | 返回 `0`（保留）/ `2`（强杀） | `athena keep: <pkg>#<userId>` / `athena force kill: <pkg>#<userId>`（装载 `athena hooks installed: 1`） |
-| 4 | 划卡决策点 | `com.oplus.athena.systemservice.action.prockill.clear.v#D0(t, h, r0.a, ClearRecord, ProcDetailInfo)` | 不杀：跳过；必杀：调用 athena 自己的 force-stop 后跳过 | 不返回值，直接改写流程 | `athena swipe keep: com.xunmeng.pinduoduo#998`、`athena swipe force kill: <pkg>#<userId>`（装载 `athena swipe hooks installed: 1`） |
+| 3 | athena 保留判定 | 按形状挂：判定类里所有「返回 int、首参 `ProcDetailInfo`、2~3 参」的方法<br>CO16 `FilterHelper#getStopTypeInner` / `getStopType`<br>CO15 `i1.k0#U0` / `V0` / `W0` | 覆盖内存清理、深度清理等其它调用方 | 返回 `0`（保留）/ `2`（强杀） | `athena keep: <pkg>#<userId>` / `athena force kill: <pkg>#<userId>`（装载 `athena hooks installed: 3`） |
+| 4 | 划卡决策点 | 按描述符挂（`hook/RomProfile.kt`）：<br>CO16 `...prockill.clear.v#D0(t, h, r0.a, ClearRecord, ProcDetailInfo)`<br>CO15 `c2.u0#x0(t, h, b1.a, ClearRecord, ProcDetailInfo)` | 不杀：跳过；必杀：调用 athena 自己的 force-stop 后跳过 | 不返回值，直接改写流程 | `athena swipe keep: com.xunmeng.pinduoduo#998`、`athena swipe force kill: <pkg>#<userId>`（装载 `athena swipe hooks installed: 1`） |
 | 5 | 放行自身 provider 冷启动 | `com.android.server.am.OplusAppStartupManager#shouldPreventStartProvider(ProcessRecord, ContentProviderRecord, ApplicationInfo, String, int)` | 仅当目标包名 == 本模块且厂商原本要拦 → 返回 `false` | 先 `proceed()`，命中才改写为 `false` | `allowed provider start for io.github.lmq00.swipeclean (vendor block overridden)`（装载 `app startup hooks installed: 1`） |
 
 未命中时一律 `chain.proceed()` 交回系统原逻辑。表中 `swipe-up keep: com.omarea.vtools#0`、
 `swipe-up force kill: com.xunmeng.pinduoduo#0`、`athena swipe keep: com.xunmeng.pinduoduo#998`
 为真机日志样本，其余以 `<pkg>#<userId>` 占位；`* hooks installed: N` 装载行取自完整重启后的实测输出。
 
+**锁定优先**：`#1`/`#2`/`#3`/`#4` 在判定必杀之前都先过 `hook/RecentLock.kt`
+（读 `OplusCommonConfig` 的 `recent_lock_list`，元素 `pkg#userId`）：命中锁定即按保留处理，
+日志分别为 `athena swipe locked keep: <pkg>#<userId>` / `swipe-up locked keep: <pkg>#<userId>`。
+这条判断是必须的——`#4` 直接调 athena 的 force-stop，绕过了 athena 决策方法内自带的锁定闸门
+（`c2.u0#F0`），不补就表现为「锁定卡片照样被杀」（决策见 `见 docs/decisions.md §10`）。
+
 框架侧返回值语义（`ActivityTaskSupervisor` 分支）：`0` = 杀但持有 foreground service 时保留、
 `1` = 包级白名单不杀、`2` = 进程级白名单不杀、`3` = 强制杀（即使持有 foreground service）。
 出处：`services.jar` → `com/android/server/wm/ActivityTaskSupervisor.java:1235-1253`。
 
-Hook 3 挂在 `getStopTypeInner` 而非 `getStopType`，是因为两个重载都收敛到它，一处即可覆盖。
+Hook 3 在 CO16 上挂内部的 `getStopTypeInner`（两个重载都收敛到它）；CO15 没有 Inner 拆分，
+所以改为**按形状挂**：凡是「返回 int、首参 `ProcDetailInfo`、2~3 参」的方法都挂上，
+两版共用同一条规则（`athena hooks installed` 因此从 1 变成 3）。
+
+athena 的类名分两套（CO16 未混淆、CO15 全量混淆），由 `hook/RomProfile.kt` 的
+`AthenaProfile` 描述符 + 运行时探测选择：按顺序尝试 `filterClass` 能否加载，命中即用；
+装载行 `athena profile: coloros16/athena6` / `coloros15/athena5` 说明选了哪套。
 
 **四个点缺一不可**：路径 A 只负责移除任务，真正 force-stop 的是 athena 自己的清理动作；
 Hook 1/2 返回 `3`、Hook 3 返回 `2` 之后，带常驻服务的应用仍会被 `D0` 内的闸门
@@ -291,7 +305,8 @@ uid 前缀 998 证明查询真的落在目标 user，不是回退到 0。
 | `.../hook/ModuleMain.kt` | libxposed 入口：`onSystemServerStarting` 按上表顺序装载；`onPackageLoaded` 等 athena 包加载后补挂；`systemContext()` |
 | `.../hook/ConfigBridge.kt` | 三条读取路径（开机读缓存 / 广播 / 2s TTL 惰性刷新）、启动期重试、`modeOf` 判定、`persist` 回写缓存 |
 | `.../hook/SwipeKillHooks.kt` | 框架侧 2 处 Hook，反射取 `WindowProcessController.mInfo/mName/mUserId` |
-| `.../hook/AthenaHooks.kt` | athena 侧 2 处 Hook，`FilterHelper` 取 `ProcDetailInfo.userId`；必杀调 athena force-stop |
+| `.../hook/AthenaHooks.kt` | athena 侧 2 处 Hook；判定方法按「int + 首参 `ProcDetailInfo`」形状挂，动作点与 force-stop 按 `AthenaProfile` 定位；`ProcDetailInfo.userId` 为 public 字段；必杀调 athena force-stop |
+| `.../hook/RomProfile.kt` | athena 侧的 ROM 描述符（`AthenaProfile` + `RomProfiles.ALL`）：判定类 / 划卡动作类#方法 / force-stop 类#方法；运行时按「判定类能否加载」选一套（CO16 = `athena6`，CO15 = `athena5`） |
 | `.../hook/AppStartupHooks.kt` | 放行本模块 provider 冷启动（先 `proceed`，仅当厂商要拦且包名匹配才改写为 `false`） |
 | `app/src/main/AndroidManifest.xml` | `QUERY_ALL_PACKAGES`、`MainActivity`、`ConfigProvider`（`authorities` 必须与 `Config.AUTHORITY` 逐字一致）；旧 `XposedService` provider 随依赖移除而消失 |
 | `app/src/main/resources/META-INF/xposed/{module.prop,scope.list,java_init.list}` | libxposed 元数据；`scope.list` = `system`（进程名），`staticScope=false` |
@@ -303,6 +318,7 @@ uid 前缀 998 证明查询真的落在目标 user，不是回退到 0。
 
 | 想改什么 | 改哪个文件 / 符号 |
 | --- | --- |
+| 适配新的 ColorOS / Athena 版本 | `hook/RomProfile.kt` 加一个 `AthenaProfile`（判定类、划卡动作类#方法、force-stop 类#方法），取证方法见 `见 docs/references.md §11` |
 | 新增/调整划卡判定点 | `hook/SwipeKillHooks.kt`（框架侧 `TARGET_CLASSES`）、`hook/AthenaHooks.kt`（athena 侧）；两处都在 `hook/ModuleMain.kt` 注册 |
 | 改名单元素格式或模式语义 | `Config.kt` 的 `key()` / `isLegacy()` / `MODE_*`；同步 `hook/ConfigBridge.kt#modeOf` 与 `ConfigStore`（编码规则见 `见 docs/data-model.md §名单模型`） |
 | 改配置通道（读写协议） | `ConfigProvider.kt`（读端）+ `ConfigBridge.kt`（Hook 端）+ `AndroidManifest.xml` 的 provider 声明 + `Config.AUTHORITY`（契约见 `见 docs/api.md §ConfigProvider 契约`） |
